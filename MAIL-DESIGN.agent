@@ -604,3 +604,14 @@ fi
   Never put it in docs or share it; rotate it if it was exposed.
 - Planned: an hourly script sends LKML subjects and diffstats to an LLM and
   writes picks into `~/Mail/llm` via `lei q --augment -t -o ~/Mail/llm 'mid:...'`.
+
+
+## Purge (hard delete): ~/.local/bin/nm-purge
+- `,X` macro: `macro index,pager ,X "<pipe-message>nm-purge"` (no <enter>: user confirms).
+- Reads one message on stdin, finds the thread, tombstones the Message-IDs of messages whose
+  files all live under ~/Mail/lei or ~/Mail/llm (messages with a file in sent/drafts are kept),
+  rm's those files, runs `notmuch new --no-hooks` so the DB entries vanish.
+- Tombstone list: ~/.local/share/mail-purged-ids. `nm-purge --sweep` (called at the end of the
+  post-new hook) re-deletes tombstoned messages that lei re-fetched (lei -t re-writes a whole
+  thread when a new reply arrives). Tested on a throwaway DB: purge, sent kept, resurrection swept.
+- NOTE: `,d` only tags `deleted`; neomutt's nm_exclude_tags is empty so it hides nothing.

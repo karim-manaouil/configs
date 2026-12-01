@@ -49,7 +49,11 @@ TAG THE WHOLE THREAD (index and pager; the prefix is a comma)
   ,m   +notable     ,M   remove notable
   ,o   +ongoing     ,O   remove ongoing     (auto-set when you post in a thread)
   ,t   add ANY tag  type the name, e.g. future, then Enter.   ,T  remove any tag
-  ,d   delete       tag only: hidden everywhere, file is kept. `d` does the same.
+  ,d   delete       tag only (file kept; does NOT hide it in tag views like ongoing). `d` does the same.
+  ,X   PURGE        really delete the thread's files from ~/Mail/lei|llm and from notmuch.
+                    Prompt shows `nm-purge`; press Enter to confirm. Irreversible. Your own
+                    sent mail is kept. Purged IDs are remembered (~/.local/share/mail-purged-ids)
+                    so lei cannot bring them back. Then press `$` to refresh the view.
   Every tag on a thread is copied to its NEW replies at the next sync (not inbox/unread/
   source tags). To drop a tag from a thread, remove it from the whole thread (,N ,M ,O ,T).
   F    flag/unflag one message; flagged messages show in RED in the index.
