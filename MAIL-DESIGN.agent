@@ -1,0 +1,606 @@
+<!-- MAIL-DESIGN.agent: self-contained spec; an agent can rebuild the setup from this file. -->
+# Kernel mail setup: design and files
+
+Owner: Karim Manaouil <karim.manaouil@oss.qualcomm.com>
+Stack: lei -> Maildirs -> notmuch -> neomutt, sending with msmtp (Gmail SMTP).
+
+## 0. Bootstrap from scratch (Ubuntu on WSL2)
+
+Assumes: Ubuntu, WSL2 (clipboard via `clip.exe`), a Gmail/Workspace account with
+a Google App Password for SMTP. `lei` is a separate apt package from public-inbox.
+
+1. `sudo apt install lei notmuch neomutt msmtp tmux vim`
+2. `mkdir -p ~/Mail/{lei,llm,sent,drafts} ~/.local/bin ~/.config/{neomutt,notmuch/hooks,msmtp,systemd/user} ~/.cache/neomutt`
+   (neomutt wants `cur new tmp` inside sent, drafts and llm: `for d in sent drafts llm; do mkdir -p ~/Mail/$d/{cur,new,tmp}; done`)
+3. Create the files from section 4 with the exact contents shown:
+   `.msmtprc`, `.notmuch-config`, the `post-new` hook, `lei-setup`, `mail-sync`,
+   `nm-thread-tag`, `usemutt`, `neomuttrc`, `.tmux.conf`, the systemd units.
+   Then `chmod 600 ~/.msmtprc ~/.config/msmtp/oss.pass` and
+   `chmod +x ~/.local/bin/* ~/.config/notmuch/hooks/post-new`.
+   Put the Google App Password (no spaces) alone in `~/.config/msmtp/oss.pass`.
+   Make sure `~/.local/bin` is in PATH. Copy `MAIL-QUICKGUIDE.md` to `~/`.
+4. Test sending: `echo test | msmtp -v karim.manaouil@oss.qualcomm.com`
+5. Fetch: `lei-setup` (about 10-20 min for 6 months; progress in `/tmp/lei-*.log`).
+   If one search dies with an HTTP/2 PROTOCOL_ERROR, run `lei up ~/Mail/lei/<name>`.
+6. Index: `notmuch new` and let it FINISH (about 220k files, many minutes). The
+   `post-new` hook only runs when it completes; if interrupted, nothing is
+   tagged and neomutt shows empty views. Recovery: run the hook by hand,
+   `~/.config/notmuch/hooks/post-new`.
+7. Verify: `notmuch count tag:mm`, `tag:kvm`, `tag:arm64`, `tag:inbox`.
+8. Enable sync: `systemctl --user daemon-reload && systemctl --user enable --now mail-sync.timer`
+9. Run `neomutt` (starts on `me`; jump with `.m`, `.k`, `.a`, ...), `usemutt` for help.
+
+## 1. Idea in one paragraph
+
+Mail is never sorted by moving files. lei downloads mail from lore.kernel.org
+into a few Maildirs that only act as ingestion pipes. notmuch indexes all of
+them as ONE deduplicated mailbox (one message per Message-ID) and keeps tags.
+neomutt shows virtual folders, which are saved notmuch queries, so a message
+appears in as many views as its tags say. Archiving, deleting and "read later"
+are tag changes, so files are never moved or removed and lei never fights
+with you over them.
+
+```
+lore.kernel.org --lei q/up--> ~/Mail/lei/{me,mm,kvm,arm64}   (+ ~/Mail/llm later)
+                                   |
+                              notmuch new  --post-new hook--> tags
+                                   |
+                              neomutt virtual folders (notmuch queries)
+                                   |
+                         reply --> msmtp --> smtp.gmail.com
+```
+
+Entire threads: `lei q -t` stores whole threads on disk, and neomutt's
+`nm_query_type = threads` shows whole threads for any matching message. So if
+you are CC'd on one deep reply, you still see the whole thread.
+
+## 2. Maildirs
+
+| Path | Filled by | Contents |
+|---|---|---|
+| `~/Mail/lei/me` | lei | Any thread where my address is From/To/Cc (6 months back) |
+| `~/Mail/lei/mm` | lei | linux-mm list only |
+| `~/Mail/lei/kvm` | lei | kvm and kvmarm lists only |
+| `~/Mail/lei/arm64` | lei | linux-arm-kernel list only |
+| `~/Mail/llm` | future LLM script | Messages an LLM picked as interesting |
+| `~/Mail/sent` | neomutt (`record`) | Copies of sent mail |
+| `~/Mail/drafts` | neomutt (`postponed`) | Drafts (ignored by notmuch) |
+
+A message that matches several queries exists as a file in several Maildirs
+but is one message to notmuch, with the union of tags.
+
+## 3. Tags
+
+Automatic (set by the post-new hook):
+
+- `me`, `mm`, `kvm`, `arm64`, `llm`: source, from the Maildir the file is in
+- `sent`: mail in `~/Mail/sent`
+- `inbox`, `unread`: every new message that is not mine
+- `ongoing`: any thread containing a message from me
+
+Manual (macros in neomutt):
+
+- `next`: I will get to this soon
+- `notable`: very interesting, not urgent
+- `deleted`: hidden everywhere (`exclude_tags`), file is not removed
+
+Archiving = removing `inbox`. A new reply arrives with `inbox`, so an archived
+thread resurfaces when someone replies. Threads tagged `next`, `notable` or
+`ongoing` stay visible in their own views regardless of `inbox`.
+
+## 4. Files
+
+### ~/.msmtprc (mode 600)
+```
+defaults
+auth           on
+tls            on
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+logfile        ~/.msmtp.log
+
+account        oss
+host           smtp.gmail.com
+port           465
+tls_starttls   off
+from           karim.manaouil@oss.qualcomm.com
+user           karim.manaouil@oss.qualcomm.com
+passwordeval   "cat ~/.config/msmtp/oss.pass"
+
+account default : oss
+```
+The Google app password is in `~/.config/msmtp/oss.pass` (mode 600, not shown
+here). To rotate it, overwrite that file. To harden it, replace `cat` with
+`gpg --quiet --decrypt ~/.config/msmtp/oss.pass.gpg`.
+
+### ~/.notmuch-config
+```
+[database]
+path=/home/manaouil/Mail
+hook_dir=/home/manaouil/.config/notmuch/hooks
+[user]
+name=Karim Manaouil
+primary_email=karim.manaouil@oss.qualcomm.com
+[new]
+tags=new
+ignore=drafts
+[search]
+exclude_tags=deleted
+[maildir]
+synchronize_flags=true
+```
+Tags live only in the notmuch database, so `mail-sync` writes a backup to
+`~/.notmuch-tags.bak` (restore with `notmuch restore < ~/.notmuch-tags.bak`).
+
+### ~/.config/notmuch/hooks/post-new (executable)
+```sh
+#!/bin/sh
+# Runs after `notmuch new`. At this point new messages carry tag:new.
+ME=karim.manaouil@oss.qualcomm.com
+
+# 1. Source tags come from the folder of ANY copy of the message, and are applied
+#    to messages that are not new too: a cross-post can arrive later as a second
+#    file of a message already in the database, which never gets tag:new.
+for f in me mm kvm arm64; do
+    notmuch tag +$f -- folder:lei/$f and not tag:$f
+done
+notmuch tag +llm  -- folder:llm and not tag:llm
+notmuch tag +sent -- tag:new and folder:sent
+
+# 2. Inheritance: a new message gets every tag that is already on its thread
+#    (ongoing, next, notable, archived, deleted, anything you invent, e.g. future).
+#    Not inherited: state tags, and source tags (set from the folder above).
+SKIP=' new inbox unread sent me mm kvm arm64 llm attachment signed encrypted replied passed flagged draft '
+for t in $(notmuch search --output=tags '*'); do
+    case "$SKIP" in *" $t "*) continue ;; esac
+    notmuch tag +"$t" -- "thread:{tag:$t}" and tag:new and not "tag:$t"
+done
+
+# 3. New mail is inbox+unread, except my own sent mail, and except threads that
+#    are archived or deleted: those stay out of the inbox (archived replies are
+#    still marked unread so you can find them).
+notmuch tag +inbox +unread -- tag:new and not tag:sent and not tag:archived and not tag:deleted
+notmuch tag +unread        -- tag:new and not tag:sent and tag:archived and not tag:deleted
+notmuch tag -new -- tag:new
+
+# 4. Any thread I have posted in is "ongoing" (then inherited by later replies).
+notmuch tag +ongoing -- "thread:{from:$ME}" and not tag:ongoing
+```
+
+### ~/.local/bin/lei-setup (executable)
+Creates the saved lei searches in parallel (logs in /tmp/lei-<name>.log). Run once,
+then use `lei up --all`. Lists only: no `dfn:` file matching, because it pulled
+in stable backports (a patch to `mm/` in a Greg KH `[PATCH 6.18 xxxx/1005]`
+series matched). Default window is 6 months, since replies often target old mail.
+```bash
+#!/bin/bash
+# Create the saved lei searches (in parallel). Run once; afterwards use `lei up --all`.
+# Usage: lei-setup [window]   e.g. lei-setup 3.months   (default 6.months)
+# Lists only: no dfn: file matching (it pulled in stable backports).
+# NOTE: keep the open-ended rt: range last in the query, never right before ')'.
+LORE=https://lore.kernel.org/all/
+ME='a:karim.manaouil@oss.qualcomm.com'
+W="rt:${1:-6.months}.ago.."
+OUT=$HOME/Mail/lei
+LOGDIR=${TMPDIR:-/tmp}
+
+q() { # name query
+    lei q -I "$LORE" -o "$OUT/$1" -t --dedupe=mid "$2 AND $W" > "$LOGDIR/lei-$1.log" 2>&1
+}
+
+q me    "$ME" &
+q mm    "l:linux-mm.kvack.org" &
+q kvm   "(l:kvm.vger.kernel.org OR l:kvmarm.lists.linux.dev)" &
+q arm64 "l:linux-arm-kernel.lists.infradead.org" &
+wait
+grep -H -E 'written|^E:' "$LOGDIR"/lei-{me,mm,kvm,arm64}.log
+```
+Gotchas: an open-ended `rt:...ago..` range must be last in the query, never
+right before a `)`, or lore returns HTTP 500. The `List-Id` header you see on a
+message can name another list, because cross-posted mail is stored once; `l:`
+still matches every list the message was sent to. Without `-o`, `lei q` prints
+to stdout and saves nothing (use that with `--limit` for previews). To re-fetch
+older mail: `lei edit-search <dir>` and delete the `lastresult`/`maxuid` lines.
+
+### ~/.local/bin/mail-sync (executable)
+```sh
+#!/bin/sh
+lei up --all
+notmuch new
+notmuch dump > "$HOME/.notmuch-tags.bak"
+```
+
+### ~/.local/bin/fetchlore (executable)
+`fetchlore FOLDER [+tag|-tag ...] MSGID`: fetch a whole lore thread into a REAL folder (me|mm|kvm|arm64 =
+`~/Mail/lei/<name>`) and optionally tag the thread. Tags are not folders; passing ongoing/next/notable
+as the folder is an error with a hint. `--help` prints usage. Uses `--augment` (re-run safe) and `--no-save`.
+lore sometimes resets the connection (curl 56): lei then prints `E:` lines, so fetchlore retries up to 3 times
+(`FETCHLORE_TRIES=n`, 3s/6s backoff) and, if all fail, prints FAILED and exits 1 without indexing or tagging.
+If notmuch indexing fails (e.g. sync holds the lock) it warns, prints the tagging command to run later, exit 3.
+```bash
+#!/bin/bash
+# fetchlore FOLDER [+tag|-tag ...] MSGID   (see usage below)
+set -euo pipefail
+
+usage() {
+cat <<'__END_OF_USAGE__'
+fetchlore - fetch a whole lore.kernel.org thread into a real mail folder, optionally tag it
+
+USAGE
+  fetchlore FOLDER [+TAG|-TAG ...] MSGID
+  fetchlore -h | --help
+
+FOLDER  the real maildir the thread is stored in (its neomutt view shows it):
+          me      ~/Mail/lei/me
+          mm      ~/Mail/lei/mm
+          kvm     ~/Mail/lei/kvm
+          arm64   ~/Mail/lei/arm64
+        Tags (ongoing, next, notable) are NOT folders: add them as +TAG instead.
++TAG    add a tag to the whole thread      -TAG   remove a tag from the whole thread
+        (any name: +ongoing +next +notable +future ...; replies inherit tags at sync)
+MSGID   Message-ID, with or without <>, a "mid:" prefix, or a lore URL
+
+EXAMPLES
+  fetchlore mm 20210416154106.23721-1-kirill.shutemov@linux.intel.com
+  fetchlore mm +ongoing 20210416154106.23721-1-kirill.shutemov@linux.intel.com
+  fetchlore kvm +next +future '<abc@kernel.org>'
+  fetchlore arm64 +inbox -archived https://lore.kernel.org/all/abc@kernel.org/
+
+NOTES
+  Safe to re-run: only missing messages are added. A thread you archived stays
+  archived unless you pass  +inbox -archived.  Afterwards press $ in neomutt or
+  re-enter the folder. If a sync holds the notmuch lock, fetchlore warns and tells
+  you the tagging command to run later.
+__END_OF_USAGE__
+}
+die() { echo "fetchlore: $*" >&2; echo "Try: fetchlore --help" >&2; exit 2; }
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+case $1 in -h|--help|help) usage; exit 0 ;; esac
+
+folder=$1; shift
+case $folder in
+    me|mm|kvm|arm64) dir=$HOME/Mail/lei/$folder ;;
+    ongoing|next|notable|inbox|archived|deleted|unread|flagged)
+        die "'$folder' is a tag, not a folder. Fetch into a real folder and tag it, e.g.:  fetchlore mm +$folder <msgid>" ;;
+    *) die "'$folder' is not a folder. Use one of: me mm kvm arm64" ;;
+esac
+
+tagops=() mid=
+for a in "$@"; do
+    case $a in
+        -h|--help) usage; exit 0 ;;
+        +?*|-?*)
+            t=${a:1}
+            [[ $t =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "bad tag name in '$a' (letters, digits, _ . - only)"
+            case $t in new|sent|me|mm|kvm|arm64|llm) die "tag '$t' is managed automatically; not allowed" ;; esac
+            tagops+=("$a") ;;
+        *) [ -z "$mid" ] || die "more than one Message-ID ('$mid' and '$a')"
+           mid=$a ;;
+    esac
+done
+[ -n "$mid" ] || die "missing Message-ID"
+
+# Normalise the Message-ID.
+mid=${mid#mid:}; mid=${mid#id:}
+case $mid in
+    http*://*/*) mid=${mid#*://*/}; mid=${mid#*/}; mid=${mid%%/*}   # host/list/msgid/...
+                 mid=$(printf '%b' "${mid//%/\\x}") ;;
+esac
+mid=${mid#<}; mid=${mid%>}
+[ -n "$mid" ] || die "empty Message-ID"
+
+echo "fetching thread of <$mid> into $folder ($dir)" >&2
+# -t whole thread; --augment add to the existing maildir; --no-save no saved search
+# (so `lei up --all` ignores it); dedupe by Message-ID.
+# lore sometimes resets the connection (curl 56, HTTP/2 errors): lei then prints "E:"
+# lines and may exit 0 with a partial result, so retry on either. Re-running is safe.
+tries=${FETCHLORE_TRIES:-3} ok= out=
+for ((i = 1; i <= tries; i++)); do
+    rc=0
+    out=$(lei q -I https://lore.kernel.org/all/ -o "$dir" --augment -t --dedupe=mid \
+            --no-save "mid:$mid" 2>&1) || rc=$?
+    if [ $rc -eq 0 ] && ! grep -q '^E:' <<<"$out"; then ok=1; break; fi
+    echo "fetchlore: attempt $i/$tries failed (lei exit $rc):" >&2
+    grep -E '^E:' <<<"$out" | cut -c1-160 >&2 || true
+    [ $i -lt $tries ] && { echo "fetchlore: retrying in $((i * 3))s..." >&2; sleep $((i * 3)); }
+done
+if [ -z "$ok" ]; then
+    echo "fetchlore: FAILED after $tries attempts (network error talking to lore.kernel.org)." >&2
+    echo "fetchlore: the thread was NOT indexed or tagged. Some files may be on disk; run the same command again." >&2
+    exit 1
+fi
+grep -E 'written' <<<"$out" >&2 || true
+
+if ! nmout=$(notmuch new --quiet 2>&1); then
+    echo "fetchlore: WARNING: mail was fetched into $dir but notmuch indexing FAILED." >&2
+    if systemctl --user is-active --quiet mail-sync.service \
+       || pgrep -f '^(/usr/bin/perl -w /usr/bin/lei up|notmuch new|.*/mail-sync$)' >/dev/null; then
+        echo "fetchlore: a sync (mail-sync / notmuch new / lei up) is running and holds the database lock." >&2
+    fi
+    echo "fetchlore: notmuch said: $nmout" >&2
+    echo "fetchlore: the thread is NOT visible or tagged yet. When the sync is done run:" >&2
+    echo "    notmuch new && notmuch tag ${tagops[*]:-} -- 'thread:{id:$mid}'" >&2
+    exit 3
+fi
+
+if [ "$(notmuch count "id:\"$mid\"")" -eq 0 ]; then
+    echo "fetchlore: nothing found for <$mid> (wrong Message-ID, or not on lore yet)" >&2
+    exit 1
+fi
+
+if [ ${#tagops[@]} -gt 0 ]; then
+    notmuch tag "${tagops[@]}" -- "thread:{id:\"$mid\"}"
+    echo "tagged thread: ${tagops[*]}" >&2
+fi
+cnt=$(notmuch count "thread:{id:\"$mid\"}")
+echo "done: thread has $cnt messages in $folder" >&2
+```
+
+### ~/.config/systemd/user/mail-sync.{service,timer}
+```ini
+# mail-sync.service
+[Unit]
+Description=Fetch kernel mail with lei and index with notmuch
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mail-sync
+
+# mail-sync.timer
+[Unit]
+Description=Run mail-sync every 20 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=20min
+
+[Install]
+WantedBy=timers.target
+```
+Enable: `systemctl --user daemon-reload && systemctl --user enable --now mail-sync.timer`
+
+### ~/.local/bin/nm-thread-tag (executable)
+```sh
+#!/bin/sh
+# usage: nm-thread-tag +next -inbox ...   (one message on stdin)
+mid=$(grep -m1 -i '^message-id:' | sed -E 's/^[^<]*<([^>]*)>.*/\1/')
+[ -n "$mid" ] || { echo "nm-thread-tag: no Message-ID" >&2; exit 1; }
+notmuch tag "$@" -- "thread:{id:\"$mid\"}"
+```
+Neomutt pipes the current message into it, and it tags the whole thread.
+
+### ~/.config/neomutt/neomuttrc
+Complete file. Notes: virtual-mailbox and `<change-folder>` URLs must write spaces
+as `%20` in macros; `nm_query_type = threads` gives whole-thread views;
+pager `<Up>/<Down>/<PageUp>/<PageDown>` scroll text (not next message);
+`d` is remapped to tag-only delete so neomutt never removes lei files.
+```
+# ---------- Storage / notmuch ----------
+set mbox_type = Maildir
+set folder = ~/Mail
+set record = "~/Mail/sent"
+set postponed = "~/Mail/drafts"
+set header_cache = ~/.cache/neomutt
+set nm_default_url = "notmuch:///home/manaouil/Mail"
+set nm_query_type = threads          # any matching message shows its entire thread
+set nm_unread_tag = unread
+set virtual_spoolfile = yes
+set spoolfile = "notmuch://?query=tag:me and tag:inbox"
+set wait_key = no
+
+virtual-mailboxes \
+  "me"       "notmuch://?query=tag:me and tag:inbox" \
+  "mm"       "notmuch://?query=tag:mm and tag:inbox" \
+  "kvm"      "notmuch://?query=tag:kvm and tag:inbox" \
+  "arm64"    "notmuch://?query=tag:arm64 and tag:inbox" \
+  "llm"      "notmuch://?query=tag:llm and tag:inbox" \
+  "ongoing"  "notmuch://?query=tag:ongoing" \
+  "next"     "notmuch://?query=tag:next" \
+  "notable"  "notmuch://?query=tag:notable"
+
+# ---------- Sending (msmtp) ----------
+set sendmail = "/usr/bin/msmtp"
+set realname = "Karim Manaouil"
+set from = "karim.manaouil@oss.qualcomm.com"
+set use_from = yes
+set envelope_from = yes
+set edit_headers = yes
+
+# ---------- Kernel-friendly composing ----------
+set editor = "vim -c 'set tw=72 ft=mail'"
+set text_flowed = no
+set send_charset = "us-ascii:utf-8"
+set include = yes
+set indent_string = "> "
+set attribution = "On %d, %n wrote:"
+set fast_reply = yes
+set markers = no
+set mime_forward = no
+alternative_order text/plain text/html
+unignore Message-Id:
+
+# ---------- Reading ----------
+set sort = threads
+set sort_aux = last-date-received
+set strict_threads = yes
+set collapse_unread = yes
+set pager_stop = yes
+set sleep_time = 0
+set quit = ask-yes
+# Pager: arrows and PgUp/PgDn scroll the text; j/k (default) still go to the
+# next/previous message.
+bind pager <Up>       previous-line
+bind pager <Down>     next-line
+bind pager <PageUp>   previous-page
+bind pager <PageDown> next-page
+# Thread order at runtime (threads are ordered relative to each other by sort_aux; neomutt does not
+# re-sort when sort_aux changes, so the macros toggle `sort` to force it):
+#   ,sf  first message of the thread (e.g. patch 00/NN), newest thread on top
+#   ,sF  first message of the thread, oldest thread on top
+#   ,sl  last activity in the thread, newest at the bottom   (startup default)
+#   ,sL  last activity in the thread, newest on top
+macro index ,sf ":set sort_aux=reverse-date-received<enter>:set sort=date<enter>:set sort=threads<enter>"      "threads: by first message, newest on top"
+macro index ,sF ":set sort_aux=date-received<enter>:set sort=date<enter>:set sort=threads<enter>"              "threads: by first message, oldest on top"
+macro index ,sl ":set sort_aux=last-date-received<enter>:set sort=date<enter>:set sort=threads<enter>"         "threads: by last activity, newest at bottom"
+macro index ,sL ":set sort_aux=reverse-last-date-received<enter>:set sort=date<enter>:set sort=threads<enter>" "threads: by last activity, newest on top"
+bind index = collapse-all
+bind index - collapse-thread
+
+# ---------- Tagging (whole thread, via notmuch) ----------
+macro index,pager ,n "<pipe-message>nm-thread-tag +next<enter><check-stats>"                "thread: +next"
+macro index,pager ,N "<pipe-message>nm-thread-tag -next<enter><check-stats>"                "thread: -next"
+macro index,pager ,m "<pipe-message>nm-thread-tag +notable<enter><check-stats>"             "thread: +notable"
+macro index,pager ,M "<pipe-message>nm-thread-tag -notable<enter><check-stats>"             "thread: -notable"
+macro index,pager ,o "<pipe-message>nm-thread-tag +ongoing<enter><check-stats>"             "thread: +ongoing"
+macro index,pager ,a "<pipe-message>nm-thread-tag +archived -inbox -unread<enter><check-stats>" "thread: archive (replies stay archived)"
+macro index,pager ,A "<pipe-message>nm-thread-tag -archived +inbox<enter><check-stats>"            "thread: unarchive"
+macro index,pager ,O "<pipe-message>nm-thread-tag -ongoing<enter><check-stats>"             "thread: -ongoing"
+# Any tag: ,t then type the tag name (e.g. future) and Enter. ,T removes one. Tags are inherited by replies.
+macro index,pager ,t "<pipe-message>nm-thread-tag +"  "thread: add any tag (type name, Enter)"
+macro index,pager ,T "<pipe-message>nm-thread-tag -"  "thread: remove any tag (type name, Enter)"
+macro index,pager ,d "<pipe-message>nm-thread-tag +deleted -inbox -unread<enter><check-stats>" "thread: delete (tag only)"
+
+# Safety: never let mutt's own delete remove files from the lei maildirs.
+macro index,pager d ",d" "delete thread (tag only)"
+bind index,pager D noop
+
+# ---------- Jump to virtual folders: . + letter ----------
+bind index . noop
+bind pager . noop
+macro index,pager .i "<change-folder>notmuch://?query=tag:me%20and%20tag:inbox<enter>"    "go: me"
+macro index,pager .m "<change-folder>notmuch://?query=tag:mm%20and%20tag:inbox<enter>"    "go: mm"
+macro index,pager .k "<change-folder>notmuch://?query=tag:kvm%20and%20tag:inbox<enter>"   "go: kvm"
+macro index,pager .a "<change-folder>notmuch://?query=tag:arm64%20and%20tag:inbox<enter>" "go: arm64"
+macro index,pager .l "<change-folder>notmuch://?query=tag:llm%20and%20tag:inbox<enter>"   "go: llm"
+macro index,pager .o "<change-folder>notmuch://?query=tag:ongoing<enter>"             "go: ongoing"
+macro index,pager .n "<change-folder>notmuch://?query=tag:next<enter>"                "go: next"
+macro index,pager .N "<change-folder>notmuch://?query=tag:notable<enter>"             "go: notable"
+
+# ---------- Colors ----------
+# Only ">" starts quoted text. The default regex also treats | : } # as quotes,
+# which turned "};", "#include" and "|| ..." lines in diffs green.
+set quote_regex = "^([ \t]*>)+"
+
+color quoted  brightblue default
+color quoted1 magenta    default
+color quoted2 yellow     default
+color quoted3 cyan       default
+
+# Diffs (later rules win, so the specific file headers come last)
+color body green        default "^\\+.*"
+color body red          default "^-.*"
+color body cyan         default "^@@ .*"
+color body brightwhite  default "^(diff --git|index [0-9a-f]+\\.\\.|\\+\\+\\+ |--- ).*"
+color body yellow       default "^(Signed-off-by|Reviewed-by|Acked-by|Tested-by|Co-developed-by|Reported-by|Suggested-by|Fixes|Cc|Link):.*"
+
+# Flagged messages (toggle with F) are red in the index.
+color index red default "~F"
+
+# ---------- Folder counts in the y / c? lists ----------
+set mail_check_stats = yes
+set mail_check_stats_interval = 300
+```
+
+### ~/.tmux.conf
+```
+# Simple copy/paste for WSL.
+set -g mouse on                  # mouse selects inside one pane only
+set -g mode-keys vi
+set -g history-limit 50000
+set -g set-clipboard on          # also try OSC 52 (works in Windows Terminal)
+
+# Drag with the mouse, release, and the text goes to the Windows clipboard.
+bind -T copy-mode-vi MouseDragEnd1Pane send -X copy-pipe-and-cancel 'clip.exe'
+bind -T copy-mode    MouseDragEnd1Pane send -X copy-pipe-and-cancel 'clip.exe'
+
+# Keyboard: Ctrl+b [  then v to start, y to copy.
+bind -T copy-mode-vi v send -X begin-selection
+bind -T copy-mode-vi y send -X copy-pipe-and-cancel 'clip.exe'
+
+# Select with the mouse even in full-screen apps (neomutt, vim) that use the
+# alternate screen. tmux's default sends the drag to the app in that case.
+bind -n MouseDrag1Pane if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'copy-mode -M'
+
+# Mouse wheel in full-screen apps (neomutt, less, vim): send Up/Down keys, 3 at a time.
+# Elsewhere keep tmux's default (enter copy-mode and scroll the scrollback).
+bind -n WheelUpPane   if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'if -F "#{alternate_on}" "send-keys -N 3 Up" "copy-mode -e"'
+bind -n WheelDownPane if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'if -F "#{alternate_on}" "send-keys -N 3 Down" ""'
+```
+Releasing a mouse drag copies to the Windows clipboard via `clip.exe` (WSL2).
+Two overrides of tmux defaults are needed for full-screen apps (neomutt uses
+the alternate screen):
+- `MouseDrag1Pane`: the default hands drags to the app instead of selecting.
+- `WheelUpPane`/`WheelDownPane`: the wheel is turned into Up/Down keys (3 per
+  notch) so it moves through the index and scrolls the pager; in a normal shell
+  it still enters tmux scrollback.
+Shift+drag bypasses tmux. The pager arrow/PgUp/PgDn bindings in `neomuttrc`
+make the wheel scroll text rather than jump to the next message.
+
+### ~/.local/bin/usemutt (executable)
+```sh
+#!/bin/sh
+# Print the neomutt quick guide.
+guide="$HOME/MAIL-QUICKGUIDE.md"
+[ -r "$guide" ] || { echo "usemutt: $guide not found" >&2; exit 1; }
+if [ -t 1 ]; then
+    exec ${PAGER:-less} -FRX "$guide"
+else
+    cat "$guide"
+fi
+```
+
+## 5. Sending patches and applying series
+
+- Replies: neomutt + msmtp.
+- `git send-email`: `git config --global sendemail.smtpServer /usr/bin/msmtp`
+- Apply a series by Message-ID: `b4 am -o - <msgid> | git am`
+
+## 6. Operating notes, known issues, tuning
+
+- Widening a lei search: `lei edit-search ~/Mail/lei/mm`, delete the
+  `lastresult`/`maxuid` lines so older mail is fetched. `lei daemon-kill` if
+  lei misbehaves. `lei forget-search <dir>` removes a search.
+- Adding an interest: another Maildir plus query in `lei-setup`, a `+tag` line
+  in the hook, and a `virtual-mailboxes` line plus `.x` jump macro.
+- Duplicates: `--dedupe=mid` only dedupes within one lei search. A cross-posted
+  message exists as a file in several Maildirs. notmuch treats them as one
+  message (shared tags), so only use the notmuch views, not the raw Maildirs.
+- Tags live only in the notmuch DB. `mail-sync` backs them up to
+  `~/.notmuch-tags.bak` (`notmuch restore < ~/.notmuch-tags.bak`).
+- Performance (measured, ~58k-message mm view): first open 10-40 s; notmuch
+  vfolder reopen 6-8 s every time (neomutt's notmuch backend re-reads
+  everything; `notmuch search --output=files` alone is 4 s); a plain Maildir
+  reopens in 1.7 s thanks to the header cache (~126 MB sqlite in
+  `~/.cache/neomutt`). neomutt holds one mailbox at a time. Options not yet
+  done, in order: (1) auto-archive old mail from views, e.g. in post-new
+  `notmuch tag -inbox -- 'tag:inbox and date:..1month'`; (2) symlink-Maildir
+  views regenerated from notmuch queries by `mail-sync`; (3) Dovecot virtual
+  folders over IMAP. Last month alone is about 33k arm64 msgs / 3.2k threads.
+- `fetchlore mm|kvm|arm64|me <id>` writes into the real `~/Mail/lei/<name>` (the maildir behind that
+  neomutt view), so the thread gets the source tag and shows there. Any other MAILDIR name only
+  gets inbox/unread and appears in no view.
+- Tag inheritance: the hook copies every tag on a thread to its new replies, except state tags
+  (new inbox unread sent attachment replied flagged ...) and source tags (from the folder). So
+  ongoing, next, notable and any custom tag (e.g. `future`, added with `,t`) carry over.
+  Archive is the tag `archived` (+ inbox removed): replies inherit it, get NO inbox (so they
+  stay hidden; they are still marked unread) until `,A`. `deleted` behaves the same.
+  Threads archived with the old macro (just -inbox) have no `archived` tag: none existed.
+- Thread order: `sort=threads`; threads are ordered relative to each other by `sort_aux`.
+  `last-date-received` = newest reply (startup default); `date-received` = first message of the thread
+  (cover letter). neomutt "received" = the Date header here, not file mtime (verified), so old fetched mail
+  sorts correctly. neomutt does not re-sort when `sort_aux` changes, so the `,s?` macros toggle `sort`.
+- Hook gotcha: `post-new` runs only if `notmuch new` completes.
+- Source tags are applied by folder to ALL messages (not just `tag:new`): a cross-post that
+  arrives later as a second file of a known message never gets tag:new, so tagging only
+  new mail left it out of the mm/kvm/arm64 view. The hook now takes ~25 s per run.
+- Colors: default `quote_regex` colored `};`, `#include`, `||` lines as quotes;
+  the config restricts quotes to `>`.
+- Not yet verified: the lei `me` search returned 0 matches at setup (check that
+  `a:karim.manaouil@oss.qualcomm.com` is right; older addresses may be needed);
+  `git config --global sendemail.smtpServer /usr/bin/msmtp`; first real send.
+- No IMAP is configured. Private mail not on public lists would need IMAP
+  (OAuth2) added separately.
+- Security: the app password lives only in `~/.config/msmtp/oss.pass` (600).
+  Never put it in docs or share it; rotate it if it was exposed.
+- Planned: an hourly script sends LKML subjects and diffstats to an LLM and
+  writes picks into `~/Mail/llm` via `lei q --augment -t -o ~/Mail/llm 'mid:...'`.
