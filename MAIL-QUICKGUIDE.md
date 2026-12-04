@@ -25,38 +25,50 @@ VIRTUAL FOLDERS (jump with . + letter; `c` then `?` also lists them)
 MOVING AROUND
   Index:  Up/Down move message, Ctrl+n/Ctrl+p next/previous thread, Enter open
           Space page down, PgUp/PgDn page, Mouse wheel moves 3 messages
-          =  collapse ALL threads    -  collapse/expand this thread
-          Esc v / Esc V  mutt's collapse thread / all
+          Threads start collapsed. `-` / za expand-collapse this thread, `=` / zA all (see COLLAPSED THREADS)
           q back/quit    / search, n next match    $ refresh
           l pattern limit the view  (`l all` resets)     see LIMIT PATTERNS
   Pager:  Up/Down, PgUp/PgDn, Space, Mouse wheel scroll the text (3 lines per notch)
           j / k next / previous message     Tab next unread     i back to index
           h full headers     v attachments     Ctrl+r mark thread read
 
+WHEN A REPLY ARRIVES IN A THREAD
+  After the next sync the thread turns bold, its (N) count grows and it moves to the top.
+  It keeps the thread's tags (ongoing, next, ...). Press $ to refresh the open view.
+  Archived thread: reply stays archived (not in the inbox, still unread). Purged thread: only the
+  new reply comes back. Your own reply tags the thread ongoing.
+
+DISPLAY
+  Newest threads on top. Dates look like `02 Oct 25`; no message number; `(3)` = messages in the thread
+  (index_format in neomuttrc).
+  Unread messages are bold and bright, read ones dim gray, flagged ones red.
+
+COLLAPSED THREADS (folders open with one line per thread)
+  za / Esc-v   expand or collapse the thread under the cursor
+  zA / Esc-V   expand or collapse ALL threads (press twice if some were open)
+  Collapsed lines show the first message; a thread with unread mail is still collapsed.
+
 THREAD ORDER (switch at runtime, index only)
   ,sf  by FIRST message (the 00/NN cover letter), newest thread on top
   ,sF  by first message, oldest thread on top
-  ,sl  by LAST activity (newest reply), newest at the bottom   <- startup default
-  ,sL  by last activity, newest on top
+  ,sl  by LAST activity (newest reply), newest at the bottom
+  ,sL  by last activity, newest on top                          <- startup default
   Order uses the message Date: header, not the download time. By hand: :set sort_aux=...
   then toggle `:set sort=date` and `:set sort=threads` (neomutt does not re-sort on its own).
 
 TAG THE WHOLE THREAD (index and pager; the prefix is a comma)
-  ,a   archive      tag "archived", remove inbox+unread. Replies stay archived (hidden,
-                    still marked unread). Find them with ongoing/next/notable or a search.
+  ,a   archive      tag "archived", remove inbox+unread. Replies inherit it and stay archived
+                    (out of the inbox views, still marked unread). Views ongoing/next/notable still show them.
   ,A   unarchive    back to the inbox
   ,n   +next        ,N   remove next
   ,m   +notable     ,M   remove notable
   ,o   +ongoing     ,O   remove ongoing     (auto-set when you post in a thread)
   ,t   add ANY tag  type the name, e.g. future, then Enter.   ,T  remove any tag
   ,d   delete       tag only (file kept; does NOT hide it in tag views like ongoing). `d` does the same.
-  ,X   PURGE        really delete the thread's files from ~/Mail/lei|llm and from notmuch.
-                    Prompt shows `nm-purge`; press Enter to confirm. Irreversible. Your own
-                    sent mail is kept. Purged IDs are remembered (~/.local/share/mail-purged-ids)
-                    so lei cannot bring them back. Then press `$` to refresh the view.
-  Every tag on a thread is copied to its NEW replies at the next sync (not inbox/unread/
-  source tags). To drop a tag from a thread, remove it from the whole thread (,N ,M ,O ,T).
-  F    flag/unflag one message; flagged messages show in RED in the index.
+  ,X   PURGE        IMMEDIATELY and permanently delete the thread's files from ~/Mail/lei|llm and
+                    from notmuch. No prompt, no undo; the thread vanishes in place (cursor stays).
+                    Your own sent mail is kept (then press `$` to refresh). Purged IDs are
+                    remembered (~/.local/share/mail-purged-ids) so lei cannot bring them back.
 
 REPLYING AND COMPOSING
   r reply to sender    g group reply (normal for kernel lists)    L list reply
@@ -115,7 +127,7 @@ FILES
   ~/.config/neomutt/neomuttrc       neomutt config and macros
   ~/.config/notmuch/hooks/post-new  tagging rules (source tags, inheritance, inbox)
   ~/.tmux.conf                      mouse, wheel, copy/paste
-  ~/.local/bin/{lei-setup,mail-sync,fetchlore,nm-thread-tag,usemutt}
+  ~/.local/bin/{lei-setup,mail-sync,fetchlore,nm-thread-tag,nm-purge,usemutt}
   ~/.config/systemd/user/mail-sync.{service,timer}
   ~/MAIL-DESIGN.agent               full design, code, and rebuild steps
 

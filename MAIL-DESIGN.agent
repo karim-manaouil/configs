@@ -14,11 +14,11 @@ a Google App Password for SMTP. `lei` is a separate apt package from public-inbo
    (neomutt wants `cur new tmp` inside sent, drafts and llm: `for d in sent drafts llm; do mkdir -p ~/Mail/$d/{cur,new,tmp}; done`)
 3. Create the files from section 4 with the exact contents shown:
    `.msmtprc`, `.notmuch-config`, the `post-new` hook, `lei-setup`, `mail-sync`,
-   `nm-thread-tag`, `usemutt`, `neomuttrc`, `.tmux.conf`, the systemd units.
+   `nm-thread-tag`, `nm-purge`, `usemutt`, `neomuttrc`, `.tmux.conf`, the systemd units.
    Then `chmod 600 ~/.msmtprc ~/.config/msmtp/oss.pass` and
    `chmod +x ~/.local/bin/* ~/.config/notmuch/hooks/post-new`.
    Put the Google App Password (no spaces) alone in `~/.config/msmtp/oss.pass`.
-   Make sure `~/.local/bin` is in PATH. Copy `MAIL-QUICKGUIDE.md` to `~/`.
+   Make sure `~/.local/bin` is in PATH. Copy `MAIL-QUICKGUIDE.md` to `~/`. In neomuttrc and the units, replace `manaouil` / the name and e-mail with the new user's (`grep -rn manaouil ~/.config ~/.local/bin`; `nm_default_url` and notmuch paths are absolute).
 4. Test sending: `echo test | msmtp -v karim.manaouil@oss.qualcomm.com`
 5. Fetch: `lei-setup` (about 10-20 min for 6 months; progress in `/tmp/lei-*.log`).
    If one search dies with an HTTP/2 PROTOCOL_ERROR, run `lei up ~/Mail/lei/<name>`.
@@ -82,10 +82,13 @@ Manual (macros in neomutt):
 
 - `next`: I will get to this soon
 - `notable`: very interesting, not urgent
-- `deleted`: hidden everywhere (`exclude_tags`), file is not removed
+- `deleted`: tag only (`,d`); file kept; hidden from the notmuch CLI (`exclude_tags`) but NOT from neomutt
+- `archived`: `,a`; out of the inbox views; replies inherit it and stay archived (still marked unread)
+- any custom tag via `,t`; replies inherit all thread tags except state/source tags
+- Hard delete is separate: `,X` (nm-purge, see the Purge section)
 
-Archiving = removing `inbox`. A new reply arrives with `inbox`, so an archived
-thread resurfaces when someone replies. Threads tagged `next`, `notable` or
+Archiving = `,a` (tag `archived`, remove `inbox`). Replies stay archived (see the tag
+inheritance rules in the post-new hook). Threads tagged `next`, `notable` or
 `ongoing` stay visible in their own views regardless of `inbox`.
 
 ## 4. Files
@@ -164,6 +167,9 @@ notmuch tag -new -- tag:new
 
 # 4. Any thread I have posted in is "ongoing" (then inherited by later replies).
 notmuch tag +ongoing -- "thread:{from:$ME}" and not tag:ongoing
+
+# 5. Purged messages (nm-purge tombstones) that lei fetched again: delete their files.
+"$HOME/.local/bin/nm-purge" --sweep
 ```
 
 ### ~/.local/bin/lei-setup (executable)
@@ -204,6 +210,7 @@ older mail: `lei edit-search <dir>` and delete the `lastresult`/`maxuid` lines.
 ### ~/.local/bin/mail-sync (executable)
 ```sh
 #!/bin/sh
+# Fetch new mail from lore, index it, back up tags.
 lei up --all
 notmuch new
 notmuch dump > "$HOME/.notmuch-tags.bak"
@@ -323,7 +330,7 @@ if ! nmout=$(notmuch new --quiet 2>&1); then
     exit 3
 fi
 
-if [ "$(notmuch count "id:\"$mid\"")" -eq 0 ]; then
+if [ "$(notmuch count --exclude=false "id:\"$mid\"")" -eq 0 ]; then
     echo "fetchlore: nothing found for <$mid> (wrong Message-ID, or not on lore yet)" >&2
     exit 1
 fi
@@ -332,7 +339,7 @@ if [ ${#tagops[@]} -gt 0 ]; then
     notmuch tag "${tagops[@]}" -- "thread:{id:\"$mid\"}"
     echo "tagged thread: ${tagops[*]}" >&2
 fi
-cnt=$(notmuch count "thread:{id:\"$mid\"}")
+cnt=$(notmuch count --exclude=false "thread:{id:\"$mid\"}")
 echo "done: thread has $cnt messages in $folder" >&2
 ```
 
@@ -348,11 +355,11 @@ ExecStart=%h/.local/bin/mail-sync
 
 # mail-sync.timer
 [Unit]
-Description=Run mail-sync every 20 minutes
+Description=Run mail-sync every few minutes
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=20min
+OnUnitActiveSec=30min
 
 [Install]
 WantedBy=timers.target
@@ -362,7 +369,8 @@ Enable: `systemctl --user daemon-reload && systemctl --user enable --now mail-sy
 ### ~/.local/bin/nm-thread-tag (executable)
 ```sh
 #!/bin/sh
-# usage: nm-thread-tag +next -inbox ...   (one message on stdin)
+# usage: nm-thread-tag +next -inbox ...   (one message on stdin, e.g. from mutt's <pipe-message>)
+# Applies the tag changes to the whole thread of that message.
 mid=$(grep -m1 -i '^message-id:' | sed -E 's/^[^<]*<([^>]*)>.*/\1/')
 [ -n "$mid" ] || { echo "nm-thread-tag: no Message-ID" >&2; exit 1; }
 notmuch tag "$@" -- "thread:{id:\"$mid\"}"
@@ -421,7 +429,9 @@ unignore Message-Id:
 
 # ---------- Reading ----------
 set sort = threads
-set sort_aux = last-date-received
+# Date as "02 Oct 25" (received date); rest is mutt's default index line.
+set index_format = "%Z %[%d %b %y] %-15.15L %?E?(%E)&   ? %s"
+set sort_aux = reverse-last-date-received
 set strict_threads = yes
 set collapse_unread = yes
 set pager_stop = yes
@@ -437,8 +447,8 @@ bind pager <PageDown> next-page
 # re-sort when sort_aux changes, so the macros toggle `sort` to force it):
 #   ,sf  first message of the thread (e.g. patch 00/NN), newest thread on top
 #   ,sF  first message of the thread, oldest thread on top
-#   ,sl  last activity in the thread, newest at the bottom   (startup default)
-#   ,sL  last activity in the thread, newest on top
+#   ,sl  last activity in the thread, newest at the bottom
+#   ,sL  last activity in the thread, newest on top          (startup default)
 macro index ,sf ":set sort_aux=reverse-date-received<enter>:set sort=date<enter>:set sort=threads<enter>"      "threads: by first message, newest on top"
 macro index ,sF ":set sort_aux=date-received<enter>:set sort=date<enter>:set sort=threads<enter>"              "threads: by first message, oldest on top"
 macro index ,sl ":set sort_aux=last-date-received<enter>:set sort=date<enter>:set sort=threads<enter>"         "threads: by last activity, newest at bottom"
@@ -459,6 +469,8 @@ macro index,pager ,O "<pipe-message>nm-thread-tag -ongoing<enter><check-stats>" 
 macro index,pager ,t "<pipe-message>nm-thread-tag +"  "thread: add any tag (type name, Enter)"
 macro index,pager ,T "<pipe-message>nm-thread-tag -"  "thread: remove any tag (type name, Enter)"
 macro index,pager ,d "<pipe-message>nm-thread-tag +deleted -inbox -unread<enter><check-stats>" "thread: delete (tag only)"
+# PURGE: immediate, no confirmation. nm-purge deletes files + DB entries, then writes ~/.cache/nm-purge.rc which drops the thread from the index in place.
+macro index ,X "<enter-command>set wait_key=no<enter><pipe-message>nm-purge<enter><enter-command>set wait_key=yes<enter><enter-command>source ~/.cache/nm-purge.rc<enter>"  "thread: PURGE immediately (no prompt)"
 
 # Safety: never let mutt's own delete remove files from the lei maildirs.
 macro index,pager d ",d" "delete thread (tag only)"
@@ -494,11 +506,19 @@ color body brightwhite  default "^(diff --git|index [0-9a-f]+\\.\\.|\\+\\+\\+ |-
 color body yellow       default "^(Signed-off-by|Reviewed-by|Acked-by|Tested-by|Co-developed-by|Reported-by|Suggested-by|Fixes|Cc|Link):.*"
 
 # Flagged messages (toggle with F) are red in the index.
+# Index colors: LATER rules win. Read = dim gray, unread = bold, flagged (F) = red on top of both.
+color index color245 default "~R"
+color index bold default default "~U"
 color index red default "~F"
 
 # ---------- Folder counts in the y / c? lists ----------
 set mail_check_stats = yes
 set mail_check_stats_interval = 300
+
+# Threads start collapsed (one line per thread). Esc-v / za toggles the current thread, Esc-V / zA toggles all.
+set collapse_all = yes
+bind index za collapse-thread
+bind index zA collapse-all
 ```
 
 ### ~/.tmux.conf
@@ -606,12 +626,95 @@ fi
   writes picks into `~/Mail/llm` via `lei q --augment -t -o ~/Mail/llm 'mid:...'`.
 
 
-## Purge (hard delete): ~/.local/bin/nm-purge
-- `,X` macro: `macro index,pager ,X "<pipe-message>nm-purge"` (no <enter>: user confirms).
-- Reads one message on stdin, finds the thread, tombstones the Message-IDs of messages whose
-  files all live under ~/Mail/lei or ~/Mail/llm (messages with a file in sent/drafts are kept),
-  rm's those files, runs `notmuch new --no-hooks` so the DB entries vanish.
-- Tombstone list: ~/.local/share/mail-purged-ids. `nm-purge --sweep` (called at the end of the
-  post-new hook) re-deletes tombstoned messages that lei re-fetched (lei -t re-writes a whole
-  thread when a new reply arrives). Tested on a throwaway DB: purge, sent kept, resurrection swept.
-- NOTE: `,d` only tags `deleted`; neomutt's nm_exclude_tags is empty so it hides nothing.
+## Purge (hard delete) and collapsed threads, final state
+
+### ~/.local/bin/nm-purge (executable)
+```bash
+#!/bin/bash
+# nm-purge: permanently remove a whole thread from disk and from notmuch.
+#   usage: nm-purge            (one message on stdin, e.g. mutt <pipe-message>)
+#          nm-purge --sweep    (re-delete tombstoned messages that lei fetched again)
+# Only files under ~/Mail/lei and ~/Mail/llm are removed; sent/drafts are never touched.
+# Purged Message-IDs go into a tombstone list so lei (-t re-fetches whole threads when a
+# new reply arrives) cannot resurrect them: the post-new hook runs --sweep.
+ROOTS=("$HOME/Mail/lei" "$HOME/Mail/llm")
+TOMB="$HOME/.local/share/mail-purged-ids"
+mkdir -p "$(dirname "$TOMB")"; touch "$TOMB"
+
+sweep() {   # delete files of tombstoned ids; echo count
+    local n=0 chunk
+    while mapfile -t -n 100 chunk && [ ${#chunk[@]} -gt 0 ]; do
+        q=$(printf 'id:"%s" or ' "${chunk[@]}"); q=${q% or }
+        while IFS= read -r f; do
+            for r in "${ROOTS[@]}"; do
+                case "$f" in "$r"/*) rm -f -- "$f"; n=$((n+1)) ;; esac
+            done
+        done < <(notmuch search --exclude=false --output=files "$q" 2>/dev/null)
+    done < "$TOMB"
+    echo "$n"
+}
+
+if [ "$1" = "--sweep" ]; then
+    n=$(sweep)
+    [ "$n" -gt 0 ] && notmuch new --no-hooks --quiet
+    exit 0
+fi
+
+mid=$(grep -m1 -i '^message-id:' | sed -E 's/^[^<]*<([^>]*)>.*/\1/')
+[ -n "$mid" ] || { echo "nm-purge: no Message-ID" >&2; exit 1; }
+RC="$HOME/.cache/nm-purge.rc"; mkdir -p "$HOME/.cache"; : > "$RC"   # neomutt sources this after the pipe
+Q="thread:{id:\"$mid\"}"
+
+# Messages that also have a file outside the purge roots (my sent mail, drafts) are kept.
+keep=$(notmuch search --exclude=false --output=messages "$Q and (folder:sent or folder:drafts)")
+notmuch search --exclude=false --output=messages "$Q" | sort > /tmp/.nm-purge.$$.all
+printf '%s\n' "$keep" | sort > /tmp/.nm-purge.$$.keep
+comm -23 /tmp/.nm-purge.$$.all /tmp/.nm-purge.$$.keep | sed 's/^id://' >> "$TOMB"
+removed=$(comm -23 /tmp/.nm-purge.$$.all /tmp/.nm-purge.$$.keep | wc -l)
+rm -f /tmp/.nm-purge.$$.all /tmp/.nm-purge.$$.keep
+sort -u -o "$TOMB" "$TOMB"
+notmuch search --exclude=false --output=files "$Q and not (folder:sent or folder:drafts)" |
+while IFS= read -r f; do
+    for r in "${ROOTS[@]}"; do case "$f" in "$r"/*) rm -f -- "$f" ;; esac; done
+done
+notmuch new --no-hooks --quiet
+# Dropping the thread in place makes neomutt delete every message it lists, so only do it when
+# none of them is mine (sent/drafts); otherwise the view stays stale until you press $.
+[ -z "$keep" ] && echo 'push "<delete-thread><sync-mailbox><enter>"' > "$RC"
+```
+
+How `,X` works (macro is in neomuttrc, section "Tagging"):
+- No prompt, immediate. The macro sets `wait_key=no`, pipes the current message to `nm-purge`,
+  restores `wait_key=yes`, then `source ~/.cache/nm-purge.rc`.
+- nm-purge finds the thread, tombstones the Message-IDs (~/.local/share/mail-purged-ids), removes the
+  files under ~/Mail/lei and ~/Mail/llm (messages that have a sent/drafts copy are kept), runs
+  `notmuch new --no-hooks`, and writes `push "<delete-thread><sync-mailbox><enter>"` into
+  ~/.cache/nm-purge.rc ONLY if the thread has no sent/drafts message. neomutt then drops the entries
+  in place (cursor stays; a folder reload would send the cursor to the top). With a sent message in
+  the thread the list stays stale until `$`, because <delete-thread><sync-mailbox> would delete the
+  sent files too.
+- The tombstone exists because `lei -t` re-writes a whole thread when a new reply arrives. The
+  post-new hook calls `nm-purge --sweep` to delete such resurrected files again.
+- GOTCHA: ~/.notmuch-config has `search.exclude_tags=deleted`: the CLI hides `deleted` threads but
+  neomutt does not (nm_exclude_tags is empty). Scripts that must see them (nm-purge, fetchlore's
+  existence check) use `--exclude=false`, otherwise `,X` silently does nothing on a thread that was
+  `,d`-tagged. `,d` only tags; it hides nothing in neomutt.
+- Needs `~/.cache` to exist; the script creates it.
+
+## Collapsed threads
+neomuttrc: `set collapse_all = yes`, `set collapse_unread = yes`, `bind index za collapse-thread`,
+`bind index zA collapse-all` (Esc-v / Esc-V are the defaults). Verified in a sandbox.
+
+## Display
+neomuttrc: `sort_aux = reverse-last-date-received` (newest thread on top, startup default),
+`index_format = "%Z %[%d %b %y] %-15.15L %?E?(%E)&   ? %s"` (no message number; date as 02 Oct 25; (N) = messages in the thread, %E),
+`color index bold default default "~U"` (unread bold; note: attribute + fg + bg are all required,
+`bold default "~U"` fails with "~U: no such color"). The flagged red rule stays above it.
+- Index colors: LATER `color index` rules win here (read gray color245, unread bold, flagged red last). Verified in a sandbox.
+
+## What happens when a reply arrives in an existing thread
+mail-sync (30 min timer) -> lei up -> notmuch new -> post-new hook: reply gets its source tag, inherits
+all manual thread tags, and `inbox`+`unread` (archived/deleted threads: no inbox; archived keeps unread).
+neomutt: thread turns bold, count (N) grows, thread moves to the top (sort by last activity); views do
+not auto-refresh (press `$`). Purged thread: tombstoned old messages are re-deleted by the hook sweep, the
+new reply remains alone. My own reply: tag sent, no inbox/unread, thread becomes ongoing.
